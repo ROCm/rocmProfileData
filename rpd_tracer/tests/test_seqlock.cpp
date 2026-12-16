@@ -70,7 +70,7 @@ static void test_concurrent_no_torn_reads()
     auto reader_fn = [&]() {
         while (!done.load(std::memory_order_relaxed)) {
             timespec ts;
-            clock_gettime(CLOCK_MONOTONIC, &ts);
+            clock_gettime(CLOCK_BOOTTIME, &ts);
             timestamp_t now = timespec_to_ns(ts);
             int64_t result = svc_read_offset_ns(now);
             // With drift=0, result should be exactly 0 or 1000000

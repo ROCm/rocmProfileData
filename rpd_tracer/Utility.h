@@ -92,7 +92,7 @@ static inline timestamp_t adjust_external_ts(timestamp_t ts) {
 
 static inline timestamp_t clocktime_ns() {
     timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    clock_gettime(CLOCK_BOOTTIME, &ts);
     timestamp_t now_ns = ((timestamp_t)ts.tv_sec * 1000000000) + ts.tv_nsec;
     return now_ns + svc_read_offset_ns(now_ns);
 }

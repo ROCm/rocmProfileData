@@ -51,6 +51,7 @@ set(RPD_COMMON_SRCS
   TcpConnection.cpp
   NetWriterBackend.cpp
   RemoteDataSource.cpp
+  AmdSmiDataSource.cpp
 )
 
 # ---------------------------------------------------------------------------

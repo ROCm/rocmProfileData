@@ -30,42 +30,70 @@ using rpdtracer::AmdSmiDataSource;
 using rpdtracer::AmdSmiDataSourcePrivate;
 
 
-// ---- gpu_metrics v1.x layout (from amdgpu kernel driver) ----
+// ---- gpu_metrics decoding ----
 //
-// We only need the v1.0 base fields.  All versions share this prefix;
-// later versions append fields after it.  We read structure_size bytes
-// and only touch offsets within the v1.0 region.
+// /sys/class/drm/cardN/device/gpu_metrics is a binary blob copied out of the
+// amdgpu driver.  Its layout is defined only by the kernel-internal header
+// drivers/gpu/drm/amd/include/kgd_pp_interface.h; there is no stable ABI.
+// We deliberately do not link amdsmi / rocm_smi (init/finalize hygiene breaks
+// our teardown), so we own this decoding.  The layout depends on both the GPU
+// family and the driver version, so we never key on either: the 4-byte header
+// (structure_size, format_revision, content_revision) selects the decoder.
+//
+//   - Every format_revision 1 content revision is supported.  Users are not
+//     asked to upgrade their driver to get monitor data.
+//   - v1.0 - v1.8: fixed-layout structs; each revision gets its own offsets.
+//     structure_size must equal sizeof() of our copy, so a transcription
+//     error is refused rather than misread.
+//   - v1.9+: self-describing attribute list (encoded id/type/unit/instances
+//     per value).  Unknown ids are skipped, so future revisions still parse.
+//   - Any other format, or a blob that fails to parse, is reported once and
+//     that GPU is disabled.  Never decode bytes we do not understand.
+//   - The metric set is fixed and small (see s_metricNames); new fields that
+//     appear in later revisions are not logged.
+//   - Per-instance arrays (v1.4+: gfxclk per XCD, VCN activity, ...) are
+//     reduced to one per-GPU value with max, so each metric keeps the same
+//     meaning across all revisions (v1.1-v1.3 report a single value).
+//   - Instantaneous fields only; accumulators are ignored (accumulation is
+//     left to queries over the raw samples).
+//
+// Layouts mirror the kernel's kgd_pp_interface.h, transcribed from the amdsmi
+// copy (rocm-systems@16257c0c8f1, projects/amdsmi/rocm_smi/include/rocm_smi/
+// rocm_smi_gpu_metrics.h and rocm_smi_dyn_gpu_metrics.h).  Fields we do not
+// read are still listed: they fix the offsets and sizeof() of what we do read.
 
-struct gpu_metrics_header {
+namespace {
+
+constexpr int GM_MAX_HBM_INSTANCES = 4;
+constexpr int GM_MAX_XGMI_LINKS    = 8;
+constexpr int GM_MAX_GFX_CLKS      = 8;
+constexpr int GM_MAX_CLKS          = 4;
+constexpr int GM_MAX_VCNS          = 4;
+constexpr int GM_MAX_JPEG_ENGINES  = 32;
+constexpr int GM_MAX_JPEG_ENG_V1   = 40;
+constexpr int GM_MAX_XCC           = 8;
+constexpr int GM_MAX_XCP           = 8;
+
+struct gm_header {
     uint16_t structure_size;
     uint8_t  format_revision;
     uint8_t  content_revision;
 };
 
-struct gpu_metrics_v1_base {
-    gpu_metrics_header header;
-
-    // Temperature (C)
+struct gm_v1_0 {
+    gm_header header;
+    uint64_t system_clock_counter;
     uint16_t temperature_edge;
     uint16_t temperature_hotspot;
     uint16_t temperature_mem;
     uint16_t temperature_vrgfx;
     uint16_t temperature_vrsoc;
     uint16_t temperature_vrmem;
-
-    // Utilization (%)
     uint16_t average_gfx_activity;
     uint16_t average_umc_activity;
     uint16_t average_mm_activity;
-
-    // Power (W) / Energy
     uint16_t average_socket_power;
-    uint64_t energy_accumulator;
-
-    // Driver timestamp (ns)
-    uint64_t system_clock_counter;
-
-    // Average clocks (MHz)
+    uint32_t energy_accumulator;
     uint16_t average_gfxclk_frequency;
     uint16_t average_socclk_frequency;
     uint16_t average_uclk_frequency;
@@ -73,8 +101,6 @@ struct gpu_metrics_v1_base {
     uint16_t average_dclk0_frequency;
     uint16_t average_vclk1_frequency;
     uint16_t average_dclk1_frequency;
-
-    // Current clocks (MHz)
     uint16_t current_gfxclk;
     uint16_t current_socclk;
     uint16_t current_uclk;
@@ -82,23 +108,530 @@ struct gpu_metrics_v1_base {
     uint16_t current_dclk0;
     uint16_t current_vclk1;
     uint16_t current_dclk1;
-
-    // Throttle
     uint32_t throttle_status;
-
-    // Fan
     uint16_t current_fan_speed;
+    uint8_t  pcie_link_width;
+    uint8_t  pcie_link_speed;
+};
 
-    // PCIe
+#define GM_V1_1_FIELDS                       \
+    gm_header header;                        \
+    uint16_t temperature_edge;               \
+    uint16_t temperature_hotspot;            \
+    uint16_t temperature_mem;                \
+    uint16_t temperature_vrgfx;              \
+    uint16_t temperature_vrsoc;              \
+    uint16_t temperature_vrmem;              \
+    uint16_t average_gfx_activity;           \
+    uint16_t average_umc_activity;           \
+    uint16_t average_mm_activity;            \
+    uint16_t average_socket_power;           \
+    uint64_t energy_accumulator;             \
+    uint64_t system_clock_counter;           \
+    uint16_t average_gfxclk_frequency;       \
+    uint16_t average_socclk_frequency;       \
+    uint16_t average_uclk_frequency;         \
+    uint16_t average_vclk0_frequency;        \
+    uint16_t average_dclk0_frequency;        \
+    uint16_t average_vclk1_frequency;        \
+    uint16_t average_dclk1_frequency;        \
+    uint16_t current_gfxclk;                 \
+    uint16_t current_socclk;                 \
+    uint16_t current_uclk;                   \
+    uint16_t current_vclk0;                  \
+    uint16_t current_dclk0;                  \
+    uint16_t current_vclk1;                  \
+    uint16_t current_dclk1;                  \
+    uint32_t throttle_status;                \
+    uint16_t current_fan_speed;              \
+    uint16_t pcie_link_width;                \
+    uint16_t pcie_link_speed;                \
+    uint16_t padding;                        \
+    uint32_t gfx_activity_acc;               \
+    uint32_t mem_activity_acc;               \
+    uint16_t temperature_hbm[GM_MAX_HBM_INSTANCES];
+
+struct gm_v1_1 {
+    GM_V1_1_FIELDS
+};
+
+struct gm_v1_2 {
+    GM_V1_1_FIELDS
+    uint64_t firmware_timestamp;
+};
+
+struct gm_v1_3 {
+    GM_V1_1_FIELDS
+    uint64_t firmware_timestamp;
+    uint16_t voltage_soc;
+    uint16_t voltage_gfx;
+    uint16_t voltage_mem;
+    uint16_t padding1;
+    uint64_t indep_throttle_status;
+};
+
+#undef GM_V1_1_FIELDS
+
+struct gm_v1_4 {
+    gm_header header;
+    uint16_t temperature_hotspot;
+    uint16_t temperature_mem;
+    uint16_t temperature_vrsoc;
+    uint16_t current_socket_power;
+    uint16_t average_gfx_activity;
+    uint16_t average_umc_activity;
+    uint16_t vcn_activity[GM_MAX_VCNS];
+    uint64_t energy_accumulator;
+    uint64_t system_clock_counter;
+    uint32_t throttle_status;
+    uint32_t gfxclk_lock_status;
     uint16_t pcie_link_width;
     uint16_t pcie_link_speed;
+    uint16_t xgmi_link_width;
+    uint16_t xgmi_link_speed;
+    uint32_t gfx_activity_acc;
+    uint32_t mem_activity_acc;
+    uint64_t pcie_bandwidth_acc;
+    uint64_t pcie_bandwidth_inst;
+    uint64_t pcie_l0_to_recov_count_acc;
+    uint64_t pcie_replay_count_acc;
+    uint64_t pcie_replay_rover_count_acc;
+    uint64_t xgmi_read_data_acc[GM_MAX_XGMI_LINKS];
+    uint64_t xgmi_write_data_acc[GM_MAX_XGMI_LINKS];
+    uint64_t firmware_timestamp;
+    uint16_t current_gfxclk[GM_MAX_GFX_CLKS];
+    uint16_t current_socclk[GM_MAX_CLKS];
+    uint16_t current_vclk0[GM_MAX_CLKS];
+    uint16_t current_dclk0[GM_MAX_CLKS];
+    uint16_t current_uclk;
+    uint16_t padding;
 };
+
+struct gm_v1_5 {
+    gm_header header;
+    uint16_t temperature_hotspot;
+    uint16_t temperature_mem;
+    uint16_t temperature_vrsoc;
+    uint16_t current_socket_power;
+    uint16_t average_gfx_activity;
+    uint16_t average_umc_activity;
+    uint16_t vcn_activity[GM_MAX_VCNS];
+    uint16_t jpeg_activity[GM_MAX_JPEG_ENGINES];
+    uint64_t energy_accumulator;
+    uint64_t system_clock_counter;
+    uint32_t throttle_status;
+    uint32_t gfxclk_lock_status;
+    uint16_t pcie_link_width;
+    uint16_t pcie_link_speed;
+    uint16_t xgmi_link_width;
+    uint16_t xgmi_link_speed;
+    uint32_t gfx_activity_acc;
+    uint32_t mem_activity_acc;
+    uint64_t pcie_bandwidth_acc;
+    uint64_t pcie_bandwidth_inst;
+    uint64_t pcie_l0_to_recov_count_acc;
+    uint64_t pcie_replay_count_acc;
+    uint64_t pcie_replay_rover_count_acc;
+    uint32_t pcie_nak_sent_count_acc;
+    uint32_t pcie_nak_rcvd_count_acc;
+    uint64_t xgmi_read_data_acc[GM_MAX_XGMI_LINKS];
+    uint64_t xgmi_write_data_acc[GM_MAX_XGMI_LINKS];
+    uint64_t firmware_timestamp;
+    uint16_t current_gfxclk[GM_MAX_GFX_CLKS];
+    uint16_t current_socclk[GM_MAX_CLKS];
+    uint16_t current_vclk0[GM_MAX_CLKS];
+    uint16_t current_dclk0[GM_MAX_CLKS];
+    uint16_t current_uclk;
+    uint16_t padding;
+};
+
+struct gm_xcp_v1_0 {
+    uint32_t gfx_busy_inst[GM_MAX_XCC];
+    uint16_t jpeg_busy[GM_MAX_JPEG_ENGINES];
+    uint16_t vcn_busy[GM_MAX_VCNS];
+    uint64_t gfx_busy_acc[GM_MAX_XCC];
+};
+
+struct gm_xcp_v1_1 {
+    uint32_t gfx_busy_inst[GM_MAX_XCC];
+    uint16_t jpeg_busy[GM_MAX_JPEG_ENGINES];
+    uint16_t vcn_busy[GM_MAX_VCNS];
+    uint64_t gfx_busy_acc[GM_MAX_XCC];
+    uint64_t gfx_below_host_limit_acc[GM_MAX_XCC];
+};
+
+// The two library copies disagree on this struct: amdsmi (commit e0fa30b,
+// "GPU metrics v1.9 support") appended temperature_xcd[] to it, rocm-smi-lib
+// did not.  It is embedded in v1.8, so both v1.8 sizes are accepted below.
+struct gm_xcp_v1_2 {
+    uint32_t gfx_busy_inst[GM_MAX_XCC];
+    uint16_t jpeg_busy[GM_MAX_JPEG_ENG_V1];
+    uint16_t vcn_busy[GM_MAX_VCNS];
+    uint64_t gfx_busy_acc[GM_MAX_XCC];
+    uint64_t gfx_below_host_limit_ppt_acc[GM_MAX_XCC];
+    uint64_t gfx_below_host_limit_thm_acc[GM_MAX_XCC];
+    uint64_t gfx_low_utilization_acc[GM_MAX_XCC];
+    uint64_t gfx_below_host_limit_total_acc[GM_MAX_XCC];
+};
+
+struct gm_xcp_v1_2_xcd {
+    uint32_t gfx_busy_inst[GM_MAX_XCC];
+    uint16_t jpeg_busy[GM_MAX_JPEG_ENG_V1];
+    uint16_t vcn_busy[GM_MAX_VCNS];
+    uint64_t gfx_busy_acc[GM_MAX_XCC];
+    uint64_t gfx_below_host_limit_ppt_acc[GM_MAX_XCC];
+    uint64_t gfx_below_host_limit_thm_acc[GM_MAX_XCC];
+    uint64_t gfx_low_utilization_acc[GM_MAX_XCC];
+    uint64_t gfx_below_host_limit_total_acc[GM_MAX_XCC];
+    uint16_t temperature_xcd[GM_MAX_XCC];
+};
+
+struct gm_v1_6 {
+    gm_header header;
+    uint16_t temperature_hotspot;
+    uint16_t temperature_mem;
+    uint16_t temperature_vrsoc;
+    uint16_t current_socket_power;
+    uint16_t average_gfx_activity;
+    uint16_t average_umc_activity;
+    uint64_t energy_accumulator;
+    uint64_t system_clock_counter;
+    uint32_t accumulation_counter;
+    uint32_t prochot_residency_acc;
+    uint32_t ppt_residency_acc;
+    uint32_t socket_thm_residency_acc;
+    uint32_t vr_thm_residency_acc;
+    uint32_t hbm_thm_residency_acc;
+    uint32_t gfxclk_lock_status;
+    uint16_t pcie_link_width;
+    uint16_t pcie_link_speed;
+    uint16_t xgmi_link_width;
+    uint16_t xgmi_link_speed;
+    uint32_t gfx_activity_acc;
+    uint32_t mem_activity_acc;
+    uint64_t pcie_bandwidth_acc;
+    uint64_t pcie_bandwidth_inst;
+    uint64_t pcie_l0_to_recov_count_acc;
+    uint64_t pcie_replay_count_acc;
+    uint64_t pcie_replay_rover_count_acc;
+    uint32_t pcie_nak_sent_count_acc;
+    uint32_t pcie_nak_rcvd_count_acc;
+    uint64_t xgmi_read_data_acc[GM_MAX_XGMI_LINKS];
+    uint64_t xgmi_write_data_acc[GM_MAX_XGMI_LINKS];
+    uint64_t firmware_timestamp;
+    uint16_t current_gfxclk[GM_MAX_GFX_CLKS];
+    uint16_t current_socclk[GM_MAX_CLKS];
+    uint16_t current_vclk0[GM_MAX_CLKS];
+    uint16_t current_dclk0[GM_MAX_CLKS];
+    uint16_t current_uclk;
+    uint16_t num_partition;
+    gm_xcp_v1_0 xcp_stats[GM_MAX_XCP];
+    uint32_t pcie_lc_perf_other_end_recovery;
+};
+
+// v1.7 and v1.8 share a layout apart from the per-partition struct.
+template <typename XCP>
+struct gm_v1_7_8 {
+    gm_header header;
+    uint16_t temperature_hotspot;
+    uint16_t temperature_mem;
+    uint16_t temperature_vrsoc;
+    uint16_t current_socket_power;
+    uint16_t average_gfx_activity;
+    uint16_t average_umc_activity;
+    uint64_t mem_max_bandwidth;
+    uint64_t energy_accumulator;
+    uint64_t system_clock_counter;
+    uint32_t accumulation_counter;
+    uint32_t prochot_residency_acc;
+    uint32_t ppt_residency_acc;
+    uint32_t socket_thm_residency_acc;
+    uint32_t vr_thm_residency_acc;
+    uint32_t hbm_thm_residency_acc;
+    uint32_t gfxclk_lock_status;
+    uint16_t pcie_link_width;
+    uint16_t pcie_link_speed;
+    uint16_t xgmi_link_width;
+    uint16_t xgmi_link_speed;
+    uint32_t gfx_activity_acc;
+    uint32_t mem_activity_acc;
+    uint64_t pcie_bandwidth_acc;
+    uint64_t pcie_bandwidth_inst;
+    uint64_t pcie_l0_to_recov_count_acc;
+    uint64_t pcie_replay_count_acc;
+    uint64_t pcie_replay_rover_count_acc;
+    uint32_t pcie_nak_sent_count_acc;
+    uint32_t pcie_nak_rcvd_count_acc;
+    uint64_t xgmi_read_data_acc[GM_MAX_XGMI_LINKS];
+    uint64_t xgmi_write_data_acc[GM_MAX_XGMI_LINKS];
+    uint16_t xgmi_link_status[GM_MAX_XGMI_LINKS];
+    uint16_t padding;
+    uint64_t firmware_timestamp;
+    uint16_t current_gfxclk[GM_MAX_GFX_CLKS];
+    uint16_t current_socclk[GM_MAX_CLKS];
+    uint16_t current_vclk0[GM_MAX_CLKS];
+    uint16_t current_dclk0[GM_MAX_CLKS];
+    uint16_t current_uclk;
+    uint16_t num_partition;
+    XCP xcp_stats[GM_MAX_XCP];
+    uint32_t pcie_lc_perf_other_end_recovery;
+};
+
+using gm_v1_7     = gm_v1_7_8<gm_xcp_v1_1>;
+using gm_v1_8     = gm_v1_7_8<gm_xcp_v1_2>;
+using gm_v1_8_xcd = gm_v1_7_8<gm_xcp_v1_2_xcd>;
+
+// sizeof() of the amdsmi structs at the commit cited above.  The decoder
+// requires structure_size to equal these.
+static_assert(sizeof(gm_v1_0) == 80,       "gpu_metrics_v1_0 layout");
+static_assert(sizeof(gm_v1_1) == 96,       "gpu_metrics_v1_1 layout");
+static_assert(sizeof(gm_v1_2) == 104,      "gpu_metrics_v1_2 layout");
+static_assert(sizeof(gm_v1_3) == 120,      "gpu_metrics_v1_3 layout");
+static_assert(sizeof(gm_v1_4) == 288,      "gpu_metrics_v1_4 layout");
+static_assert(sizeof(gm_v1_5) == 360,      "gpu_metrics_v1_5 layout");
+static_assert(sizeof(gm_v1_6) == 1664,     "gpu_metrics_v1_6 layout");
+static_assert(sizeof(gm_v1_7) == 2208,     "gpu_metrics_v1_7 layout");
+static_assert(sizeof(gm_v1_8_xcd) == 4000, "gpu_metrics_v1_8 layout (amdsmi)");
+static_assert(sizeof(gm_v1_8) == 4000 - GM_MAX_XCP * GM_MAX_XCC * sizeof(uint16_t),
+              "gpu_metrics_v1_8 layout (rocm-smi-lib)");
+
+// v1.9+ attribute encoding (AMDGPU_METRICS_ENC_ATTR).  Each record is a u64
+// encoding followed by <instances> values of <type>.
+constexpr uint64_t GM_ATTR_INST_MASK  = 0x3FF;
+constexpr int      GM_ATTR_ID_SHIFT   = 10;
+constexpr uint64_t GM_ATTR_ID_MASK    = 0x3FF;
+constexpr int      GM_ATTR_TYPE_SHIFT = 20;
+constexpr uint64_t GM_ATTR_TYPE_MASK  = 0xF;
+
+// Attribute ids (AMDGPU_METRICS_ATTR_ID_*), only the ones we read.
+enum : uint32_t {
+    GM_ID_TEMPERATURE_HOTSPOT  = 0,
+    GM_ID_TEMPERATURE_MEM      = 1,
+    GM_ID_CURR_SOCKET_POWER    = 3,
+    GM_ID_AVERAGE_GFX_ACTIVITY = 4,
+    GM_ID_AVERAGE_UMC_ACTIVITY = 5,
+    GM_ID_SYSTEM_CLOCK_COUNTER = 8,
+    GM_ID_CURRENT_GFXCLK       = 33,
+    GM_ID_CURRENT_UCLK         = 37,
+    GM_ID_VCN_BUSY             = 42,
+};
+
+
+// ---- Decoded sample: the only values rpd reads, independent of revision ----
+
+enum GpuField {
+    F_GFX_ACTIVITY,
+    F_UMC_ACTIVITY,
+    F_MM_ACTIVITY,
+    F_SCLK,
+    F_MCLK,
+    F_TEMP_EDGE,
+    F_TEMP_HOTSPOT,
+    F_TEMP_MEM,
+    F_POWER,
+    F_COUNT
+};
+
+struct GpuSample {
+    uint64_t timestamp {0};
+    bool     has[F_COUNT] {};
+    int64_t  value[F_COUNT] {};
+
+    // Multiple instances of a field are reduced with max.
+    void put(GpuField f, int64_t v)
+    {
+        if (!has[f] || v > value[f]) {
+            value[f] = v;
+            has[f] = true;
+        }
+    }
+
+    // All-ones is the driver's "not supported / not present" marker.
+    template <typename T>
+    void take(GpuField f, T v)
+    {
+        if (v == static_cast<T>(~T(0)))
+            return;
+        put(f, static_cast<int64_t>(v));
+    }
+
+    template <typename T, size_t N>
+    void take(GpuField f, const T (&a)[N]) { for (const T &v : a) take(f, v); }
+};
+
+
+// ---- Per-revision field extraction ----
+
+template <typename M>
+void extract_v1_0_to_3(const M &m, GpuSample &s)
+{
+    s.timestamp = m.system_clock_counter;
+    s.take(F_GFX_ACTIVITY, m.average_gfx_activity);
+    s.take(F_UMC_ACTIVITY, m.average_umc_activity);
+    s.take(F_MM_ACTIVITY,  m.average_mm_activity);
+    s.take(F_SCLK,         m.current_gfxclk);
+    s.take(F_MCLK,         m.current_uclk);
+    s.take(F_TEMP_EDGE,    m.temperature_edge);
+    s.take(F_TEMP_HOTSPOT, m.temperature_hotspot);
+    s.take(F_TEMP_MEM,     m.temperature_mem);
+    s.take(F_POWER,        m.average_socket_power);
+}
+
+template <typename M>
+void extract_v1_4_to_5(const M &m, GpuSample &s)
+{
+    s.timestamp = m.system_clock_counter;
+    s.take(F_GFX_ACTIVITY, m.average_gfx_activity);
+    s.take(F_UMC_ACTIVITY, m.average_umc_activity);
+    s.take(F_MM_ACTIVITY,  m.vcn_activity);
+    s.take(F_SCLK,         m.current_gfxclk);
+    s.take(F_MCLK,         m.current_uclk);
+    s.take(F_TEMP_HOTSPOT, m.temperature_hotspot);
+    s.take(F_TEMP_MEM,     m.temperature_mem);
+    s.take(F_POWER,        m.current_socket_power);
+}
+
+template <typename M>
+void extract_v1_6_to_8(const M &m, GpuSample &s)
+{
+    s.timestamp = m.system_clock_counter;
+    s.take(F_GFX_ACTIVITY, m.average_gfx_activity);
+    s.take(F_UMC_ACTIVITY, m.average_umc_activity);
+    for (const auto &xcp : m.xcp_stats)
+        s.take(F_MM_ACTIVITY, xcp.vcn_busy);
+    s.take(F_SCLK,         m.current_gfxclk);
+    s.take(F_MCLK,         m.current_uclk);
+    s.take(F_TEMP_HOTSPOT, m.temperature_hotspot);
+    s.take(F_TEMP_MEM,     m.temperature_mem);
+    s.take(F_POWER,        m.current_socket_power);
+}
+
+template <typename M, typename F>
+bool decodeFixed(const uint8_t *buf, size_t len, GpuSample &s, F extract)
+{
+    gm_header h;
+    memcpy(&h, buf, sizeof(h));
+    if (h.structure_size != sizeof(M) || len < sizeof(M))
+        return false;
+    M m;
+    memcpy(&m, buf, sizeof(M));
+    extract(m, s);
+    return true;
+}
+
+const char *decodeAttrList(const uint8_t *buf, size_t len, GpuSample &s)
+{
+    static const uint8_t typeSize[] = {1, 1, 2, 2, 4, 4, 8, 8};
+    static const bool typeSigned[]  = {false, true, false, true, false, true, false, true};
+
+    size_t off = sizeof(gm_header);
+    uint32_t count;
+    if (len < off + sizeof(count))
+        return "truncated attribute count";
+    memcpy(&count, buf + off, sizeof(count));
+    off += sizeof(count);
+
+    bool haveTimestamp = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint64_t enc;
+        if (len - off < sizeof(enc))
+            return "truncated attribute header";
+        memcpy(&enc, buf + off, sizeof(enc));
+        off += sizeof(enc);
+
+        uint32_t inst = enc & GM_ATTR_INST_MASK;
+        uint32_t id   = (enc >> GM_ATTR_ID_SHIFT) & GM_ATTR_ID_MASK;
+        uint32_t type = (enc >> GM_ATTR_TYPE_SHIFT) & GM_ATTR_TYPE_MASK;
+        if (type >= sizeof(typeSize))
+            return "unknown attribute value type";
+        if (inst == 0)
+            return "attribute with zero instances";
+        size_t tsz = typeSize[type];
+        if ((len - off) / tsz < inst)
+            return "truncated attribute values";
+
+        GpuField f = F_COUNT;
+        switch (id) {
+        case GM_ID_TEMPERATURE_HOTSPOT:  f = F_TEMP_HOTSPOT; break;
+        case GM_ID_TEMPERATURE_MEM:      f = F_TEMP_MEM; break;
+        case GM_ID_CURR_SOCKET_POWER:    f = F_POWER; break;
+        case GM_ID_AVERAGE_GFX_ACTIVITY: f = F_GFX_ACTIVITY; break;
+        case GM_ID_AVERAGE_UMC_ACTIVITY: f = F_UMC_ACTIVITY; break;
+        case GM_ID_CURRENT_GFXCLK:       f = F_SCLK; break;
+        case GM_ID_CURRENT_UCLK:         f = F_MCLK; break;
+        case GM_ID_VCN_BUSY:             f = F_MM_ACTIVITY; break;
+        default: break;
+        }
+
+        if (id == GM_ID_SYSTEM_CLOCK_COUNTER) {
+            if (tsz != 8)
+                return "system_clock_counter is not 64-bit";
+            memcpy(&s.timestamp, buf + off, 8);
+            haveTimestamp = true;
+        }
+        else if (f != F_COUNT) {
+            for (uint32_t k = 0; k < inst; ++k) {
+                uint64_t raw = 0;
+                memcpy(&raw, buf + off + k * tsz, tsz);
+                int bits = int(tsz * 8);
+                uint64_t allOnes = (bits >= 64) ? ~0ull : ((1ull << bits) - 1);
+                if ((raw & allOnes) == allOnes)
+                    continue;
+                if (typeSigned[type] && bits < 64 && ((raw >> (bits - 1)) & 1))
+                    raw |= ~allOnes;
+                s.put(f, static_cast<int64_t>(raw));
+            }
+        }
+        off += inst * tsz;
+    }
+
+    if (!haveTimestamp)
+        return "no system_clock_counter attribute";
+    return nullptr;
+}
+
+// Returns nullptr on success, otherwise a reason for refusing the blob.
+const char *decodeGpuMetrics(const uint8_t *buf, size_t len, GpuSample &s)
+{
+    s = GpuSample();
+    if (len < sizeof(gm_header))
+        return "shorter than the header";
+    gm_header h;
+    memcpy(&h, buf, sizeof(h));
+    if (h.structure_size > len)
+        return "shorter than structure_size";
+    if (h.format_revision != 1)
+        return "unsupported format_revision";
+
+    bool ok;
+    switch (h.content_revision) {
+    case 0: ok = decodeFixed<gm_v1_0>(buf, len, s, extract_v1_0_to_3<gm_v1_0>); break;
+    case 1: ok = decodeFixed<gm_v1_1>(buf, len, s, extract_v1_0_to_3<gm_v1_1>); break;
+    case 2: ok = decodeFixed<gm_v1_2>(buf, len, s, extract_v1_0_to_3<gm_v1_2>); break;
+    case 3: ok = decodeFixed<gm_v1_3>(buf, len, s, extract_v1_0_to_3<gm_v1_3>); break;
+    case 4: ok = decodeFixed<gm_v1_4>(buf, len, s, extract_v1_4_to_5<gm_v1_4>); break;
+    case 5: ok = decodeFixed<gm_v1_5>(buf, len, s, extract_v1_4_to_5<gm_v1_5>); break;
+    case 6: ok = decodeFixed<gm_v1_6>(buf, len, s, extract_v1_6_to_8<gm_v1_6>); break;
+    case 7: ok = decodeFixed<gm_v1_7>(buf, len, s, extract_v1_6_to_8<gm_v1_7>); break;
+    case 8: ok = decodeFixed<gm_v1_8>(buf, len, s, extract_v1_6_to_8<gm_v1_8>)
+              || decodeFixed<gm_v1_8_xcd>(buf, len, s, extract_v1_6_to_8<gm_v1_8_xcd>);
+            break;
+    default:    // v1.9+: attribute list
+        return decodeAttrList(buf, h.structure_size, s);
+    }
+    return ok ? nullptr : "structure_size does not match the known layout";
+}
+
+}  // namespace
 
 
 // ---- Sysfs GPU device ----
 
 struct GpuDevice {
     std::string metricsPath;    // e.g. /sys/class/drm/card0/device/gpu_metrics
+    bool disabled {false};      // refused blob; reported once, never polled again
+    bool valid {false};         // sample holds this poll's values
+    GpuSample sample;
 };
 
 
@@ -140,7 +673,7 @@ public:
     void buildSlots();
     void work();
 
-    static bool collectSlot(MetricSlot &slot, gpu_metrics_v1_base &metrics, sqlite3_int64 &valueOut);
+    static bool collectSlot(MetricSlot &slot, const GpuSample &sample, sqlite3_int64 &valueOut);
 };
 
 }  // namespace rpdtracer
@@ -380,79 +913,82 @@ void AmdSmiDataSource::stopTracing()
 }
 
 
+// Runs still open stay open across a flush; they are written when the value
+// next changes or when tracing stops.  Closing them here would cut every
+// series at each periodic flush.
 void AmdSmiDataSource::flush()
 {
-    Logger &logger = Logger::singleton();
-    logger.monitorTable().endCurrentRuns(clocktime_ns());
 }
 
 
 // ---- Read gpu_metrics ----
 
-static bool readGpuMetrics(GpuDevice &gpu, gpu_metrics_v1_base &out)
+// Reads and decodes one device.  A read error skips this poll; a blob the
+// decoder refuses disables the device for the rest of the run.
+static void readGpuMetrics(GpuDevice &gpu)
 {
+    gpu.valid = false;
+    if (gpu.disabled)
+        return;
+
     int fd = open(gpu.metricsPath.c_str(), O_RDONLY);
     if (fd < 0)
-        return false;
+        return;
 
-    uint8_t buf[256];
-    ssize_t n = read(fd, buf, sizeof(buf));
+    // structure_size is a u16, so the blob always fits.
+    uint8_t buf[UINT16_MAX + 1];
+    size_t len = 0;
+    while (len < sizeof(buf)) {
+        ssize_t n = read(fd, buf + len, sizeof(buf) - len);
+        if (n < 0) {
+            close(fd);
+            return;
+        }
+        if (n == 0)
+            break;
+        len += size_t(n);
+    }
     close(fd);
 
-    if (n < (ssize_t)sizeof(gpu_metrics_header))
-        return false;
-
-    auto *hdr = reinterpret_cast<gpu_metrics_header*>(buf);
-    if (hdr->format_revision != 1)
-        return false;
-    if (n < (ssize_t)sizeof(gpu_metrics_v1_base))
-        return false;
-
-    memcpy(&out, buf, sizeof(gpu_metrics_v1_base));
-    return true;
+    const char *err = decodeGpuMetrics(buf, len, gpu.sample);
+    if (err != nullptr) {
+        unsigned fmt = len > 2 ? buf[2] : 0;
+        unsigned content = len > 3 ? buf[3] : 0;
+        fprintf(stderr, "rpd_tracer: %s: gpu_metrics v%u.%u (%zu bytes) not decoded: %s; "
+                        "monitoring disabled for this GPU\n",
+                gpu.metricsPath.c_str(), fmt, content, len, err);
+        gpu.disabled = true;
+        return;
+    }
+    gpu.valid = true;
 }
 
 
 // ---- Metric collection ----
 
 bool AmdSmiDataSourcePrivate::collectSlot(MetricSlot &slot,
-                                          gpu_metrics_v1_base &m,
+                                          const GpuSample &s,
                                           sqlite3_int64 &valueOut)
 {
     using MF = AmdSmiDataSource::MetricFlag;
-    int raw;
+    GpuField f;
 
     switch (slot.flag) {
-    case MF::METRIC_GPU_UTIL:
-        if (m.average_gfx_activity == UINT16_MAX) return false;
-        raw = m.average_gfx_activity; break;
-    case MF::METRIC_MEM_UTIL:
-        if (m.average_umc_activity == UINT16_MAX) return false;
-        raw = m.average_umc_activity; break;
-    case MF::METRIC_MM_UTIL:
-        if (m.average_mm_activity == UINT16_MAX) return false;
-        raw = m.average_mm_activity; break;
-    case MF::METRIC_SCLK:
-        if (m.current_gfxclk == UINT16_MAX) return false;
-        raw = m.current_gfxclk; break;
-    case MF::METRIC_MCLK:
-        if (m.current_uclk == UINT16_MAX) return false;
-        raw = m.current_uclk; break;
-    case MF::METRIC_TEMP_EDGE:
-        if (m.temperature_edge == UINT16_MAX) return false;
-        raw = m.temperature_edge; break;
-    case MF::METRIC_TEMP_HOTSPOT:
-        if (m.temperature_hotspot == UINT16_MAX) return false;
-        raw = m.temperature_hotspot; break;
-    case MF::METRIC_TEMP_MEM:
-        if (m.temperature_mem == UINT16_MAX) return false;
-        raw = m.temperature_mem; break;
-    case MF::METRIC_POWER:
-        if (m.average_socket_power == UINT16_MAX) return false;
-        raw = m.average_socket_power; break;
+    case MF::METRIC_GPU_UTIL:     f = F_GFX_ACTIVITY; break;
+    case MF::METRIC_MEM_UTIL:     f = F_UMC_ACTIVITY; break;
+    case MF::METRIC_MM_UTIL:      f = F_MM_ACTIVITY; break;
+    case MF::METRIC_SCLK:         f = F_SCLK; break;
+    case MF::METRIC_MCLK:         f = F_MCLK; break;
+    case MF::METRIC_TEMP_EDGE:    f = F_TEMP_EDGE; break;
+    case MF::METRIC_TEMP_HOTSPOT: f = F_TEMP_HOTSPOT; break;
+    case MF::METRIC_TEMP_MEM:     f = F_TEMP_MEM; break;
+    case MF::METRIC_POWER:        f = F_POWER; break;
     default:
         return false;
     }
+    if (!s.has[f])
+        return false;
+    int raw = int(s.value[f]);
 
     if (slot.deadband > 0 && slot.lastEmitted != INT_MIN) {
         if (abs(raw - slot.lastEmitted) < slot.deadband)
@@ -491,22 +1027,22 @@ void AmdSmiDataSourcePrivate::work()
     resource = new DbResource(std::string(dbfile), std::string("amdsmi_logger_active"));
     bool haveResource = resource->tryLock();
 
-    std::vector<gpu_metrics_v1_base> metricsCache(devices.size());
-
     while (!done) {
         if (haveResource && loggingActive) {
-            for (size_t i = 0; i < devices.size(); ++i)
-                readGpuMetrics(*devices[i], metricsCache[i]);
+            for (auto *gpu : devices)
+                readGpuMetrics(*gpu);
 
             sqlite3_int64 value;
             for (auto &slot : slots) {
-                auto &mc = metricsCache[slot.deviceIdx];
-                if (collectSlot(slot, mc, value)) {
+                const GpuDevice &gpu = *devices[slot.deviceIdx];
+                if (!gpu.valid)
+                    continue;
+                if (collectSlot(slot, gpu.sample, value)) {
                     MonitorTable::row mrow;
                     mrow.deviceId = slot.deviceIdx;
                     mrow.deviceType = slot.deviceType;
                     mrow.monitorType = slot.monitorType;
-                    mrow.start = mc.system_clock_counter;
+                    mrow.start = gpu.sample.timestamp;
                     mrow.end = 0;
                     mrow.value = value;
                     logger.monitorTable().insert(mrow);
