@@ -28,7 +28,7 @@ static void* s_shmAddr = nullptr;
 
 void create_clocksync_shm(std::string& shm_name_out) {
     timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    clock_gettime(CLOCK_BOOTTIME, &ts);
     char name[64];
     std::snprintf(name, sizeof(name), "/rpd_sync_%d_%lld",
                   static_cast<int>(getpid()),

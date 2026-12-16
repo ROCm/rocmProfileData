@@ -138,7 +138,7 @@ static bool send_probe(int sockFd, sockaddr_in* peerAddress, timestamp_t* sendTi
         return false;
 
     timespec timeSpec{};
-    if (clock_gettime(CLOCK_MONOTONIC, &timeSpec) == 0) {
+    if (clock_gettime(CLOCK_BOOTTIME, &timeSpec) == 0) {
         *sendTime = timespec_to_ns(timeSpec);
     } else {
         *sendTime = 0;
@@ -185,7 +185,7 @@ static void receive_probe(int sockFd, timestamp_t* receiveTime, int expectedProb
     }
 
     timespec timeSpec{};
-    if (clock_gettime(CLOCK_MONOTONIC, &timeSpec) == 0) {
+    if (clock_gettime(CLOCK_BOOTTIME, &timeSpec) == 0) {
         *receiveTime = timespec_to_ns(timeSpec);
     } else {
         *receiveTime = 0;
@@ -205,7 +205,7 @@ static void record_measurement(MeasurementBuffer& buffer, const Measurement& mea
 
 timespec hw_now() {
     timespec timeSpec{};
-    clock_gettime(CLOCK_MONOTONIC, &timeSpec);
+    clock_gettime(CLOCK_BOOTTIME, &timeSpec);
     return timeSpec;
 }
 
@@ -395,7 +395,7 @@ void run_probes(const char* role, const char* peerIp, int udpPort,
             const int64_t offset = (recvTimeB - sendTimeA) - (roundTripTime / 2);
 
             timespec now{};
-            clock_gettime(CLOCK_MONOTONIC, &now);
+            clock_gettime(CLOCK_BOOTTIME, &now);
             Measurement measurement{};
             measurement.timestampNs = timespec_to_ns(now);
             measurement.sendTimeA = sendTimeA;
@@ -443,7 +443,7 @@ void run_probes(const char* role, const char* peerIp, int udpPort,
             const int64_t offset = (recvTimeA - sendTimeB) - (roundTripTime / 2);
 
             timespec now{};
-            clock_gettime(CLOCK_MONOTONIC, &now);
+            clock_gettime(CLOCK_BOOTTIME, &now);
             Measurement measurement{};
             measurement.timestampNs = timespec_to_ns(now);
             measurement.sendTimeA = sendTimeA;

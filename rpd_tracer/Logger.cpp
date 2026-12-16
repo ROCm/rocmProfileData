@@ -161,7 +161,7 @@ void Logger::init()
             "RoctracerDataSourceFactory",
             "CuptiDataSourceFactory",
             "RlogDataSourceFactory",
-            "RocmSmiDataSourceFactory"
+            "AmdSmiDataSourceFactory"
             };
 
         const char *dsenv = getConfig("RPDT_DATASOURCES_PRIORITY", "datasources_priority", "");
