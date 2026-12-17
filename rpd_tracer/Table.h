@@ -296,9 +296,11 @@ class MetadataTable: public Table
 {
 public:
     MetadataTable(const char *basefile);
+    virtual ~MetadataTable();
 
     sqlite3_int64 sessionId();
     void insert(const std::string &tag, const std::string &value);
+    void writeCaptureInfo();
 
     void flush();
     void finalize();

@@ -32,6 +32,7 @@ Storage::Storage(const char *filename, bool directWrite)
     m_counterTable = new CounterTable(filename, directWrite);
 
     m_metadataTable->insert("session", fmt::format("id={} pid={}", m_metadataTable->sessionId(), GetPid()));
+    m_metadataTable->writeCaptureInfo();
 
     sqlite3_int64 offset = m_metadataTable->sessionId() * (sqlite3_int64(1) << 32);
     m_metadataTable->setIdOffset(offset);

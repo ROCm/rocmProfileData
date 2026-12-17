@@ -67,6 +67,18 @@ set_target_properties(rpd_tracer_objs PROPERTIES
 target_compile_definitions(rpd_tracer_objs PRIVATE AMD_INTERNAL_BUILD)
 target_link_libraries(rpd_tracer_objs PUBLIC SQLite::SQLite3 fmt::fmt Threads::Threads)
 
+get_filename_component(RPD_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+execute_process(
+  COMMAND git -c "safe.directory=${RPD_REPO_ROOT}" -C "${RPD_REPO_ROOT}" rev-parse --short HEAD
+  OUTPUT_VARIABLE RPD_GIT_SHA
+  OUTPUT_STRIP_TRAILING_WHITESPACE
+  ERROR_QUIET
+)
+if(NOT RPD_GIT_SHA)
+  set(RPD_GIT_SHA "unknown")
+endif()
+target_compile_definitions(rpd_tracer_objs PRIVATE RPD_TRACER_BUILD_ID="${RPD_GIT_SHA}")
+
 # rlog: mandatory dependency, used two different ways (mirrors the Makefile,
 # which both compiles rlog/src/rlog.cpp directly into rpd_tracer AND links
 # -lrlog):
@@ -171,6 +183,13 @@ if(ROCM_ROOT_DIR)
     string(STRIP "${_rocm_version}" _rocm_version)
   endif()
   string(REGEX MATCH "^[0-9]+" _rocm_major_version "${_rocm_version}")
+  target_compile_definitions(rpd_tracer_objs PRIVATE RPD_HAVE_ROCM=1)
+  if(_rocm_version)
+    target_compile_definitions(rpd_tracer_objs PRIVATE RPD_ROCM_VERSION="${_rocm_version}")
+  endif()
+  if(rocprofiler-sdk_FOUND)
+    target_compile_definitions(rpd_tracer_objs PRIVATE RPD_HAVE_ROCPROFILER_SDK=1)
+  endif()
   if(rocprofiler-sdk_FOUND AND NOT _rocm_major_version STREQUAL "6")
     message(STATUS "rpd_tracer: building with rocprofiler-sdk")
     # rocm_find_package: rocm-sdk wheels ship nlohmann_json under
@@ -245,6 +264,7 @@ if(CUDA_ROOT_DIR)
     target_sources(rpd_tracer_objs PRIVATE CuptiDataSource.cpp)
     target_include_directories(rpd_tracer_objs PRIVATE "${CUDA_ROOT_DIR}/include")
     target_link_libraries(rpd_tracer_objs PUBLIC "${CUPTI_LIBRARY}")
+    target_compile_definitions(rpd_tracer_objs PRIVATE RPD_HAVE_CUDA=1)
   endif()
 endif()
 
